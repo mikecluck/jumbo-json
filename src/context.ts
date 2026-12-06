@@ -1,20 +1,23 @@
 import type { Frame } from './types.ts';
+import { decodeUtf8Slice } from './decode.ts';
+import { RunParser } from './run-parser.ts';
 import { FrameKind, ParserState } from './types.ts';
-
-const decoder = new TextDecoder();
 
 export class ParserContext {
   chunkBaseOffset: number;
+  readonly runParser = new RunParser();
+  numberOffset: number;
   frames: Frame[];
   state: ParserState[keyof ParserState];
-  private stringChunks: (Uint8Array | string)[];
+  private stringChunks: string[];
   private numberChunks: string[];
   private parsingObjectKey: boolean;
 
   constructor() {
     this.chunkBaseOffset = 0;
+    this.numberOffset = 0;
     this.frames = [{ kind: FrameKind.Root, value: undefined }];
-    this.state = ParserState.ExpectValue;
+    this.state = ParserState.ExpectByteOrderMarkOrValue;
     this.stringChunks = [];
     this.numberChunks = [];
     this.parsingObjectKey = false;
@@ -34,7 +37,7 @@ export class ParserContext {
 
   startArray() {
     this.frames.push({ kind: FrameKind.Array, value: [] });
-    this.state = ParserState.ExpectValue;
+    this.state = ParserState.ExpectValueOrClose;
   }
 
   endArray() {
@@ -50,7 +53,8 @@ export class ParserContext {
     this.commit(this.frames.pop()!.value);
   }
 
-  startNumber() {
+  startNumber(offset: number) {
+    this.numberOffset = offset;
     this.numberChunks = [];
     this.state = ParserState.Number;
   }
@@ -74,20 +78,20 @@ export class ParserContext {
     this.state = ParserState.String;
   }
 
-  addStringChunk(chunk: string | Uint8Array) {
+  addStringChunk(chunk: string) {
     this.stringChunks.push(chunk);
   }
 
-  endString(lastChunk: Uint8Array) {
+  endString(buf: Uint8Array, start: number, end: number) {
     let result: string;
     if (this.stringChunks.length === 0) {
-      result = decoder.decode(lastChunk);
+      result = decodeUtf8Slice(buf, start, end);
     } else {
-      this.stringChunks.push(lastChunk);
       result = '';
       for (const c of this.stringChunks) {
-        result += typeof c === 'string' ? c : decoder.decode(c);
+        result += c;
       }
+      result += decodeUtf8Slice(buf, start, end);
     }
     if (this.parsingObjectKey) {
       this.parsingObjectKey = false;
@@ -98,6 +102,27 @@ export class ParserContext {
     } else {
       this.commit(result);
     }
+  }
+
+  /** The current frame must be an array. */
+  commitElements(elements: unknown[]) {
+    const frame = this.frames[this.frames.length - 1]!;
+    const array = (frame as Extract<Frame, { kind: FrameKind['Array'] }>).value;
+    for (const element of elements) {
+      array.push(element);
+    }
+    this.state = ParserState.ExpectCommaOrClose;
+  }
+
+  /** The current frame must be an object. */
+  commitMembers(members: Record<string, unknown>) {
+    const frame = this.frames[this.frames.length - 1]!;
+    const object = (frame as Extract<Frame, { kind: FrameKind['Object'] }>)
+      .value;
+    for (const key of Object.keys(members)) {
+      setOwnProperty(object, key, members[key]);
+    }
+    this.state = ParserState.ExpectCommaOrClose;
   }
 
   commit(value: unknown) {
@@ -114,20 +139,30 @@ export class ParserContext {
         break;
 
       case FrameKind.Object:
-        if (frame.pendingKey === '__proto__') {
-          // Assigning `__proto__` via normal assignment would modify the
-          // protoype instead of adding an own property.
-          Object.defineProperty(frame.value, frame.pendingKey, {
-            value,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        } else {
-          frame.value[frame.pendingKey] = value;
-        }
+        setOwnProperty(frame.value, frame.pendingKey, value);
         this.state = ParserState.ExpectCommaOrClose;
         break;
     }
   }
 }
+
+const setOwnProperty = (
+  object: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void => {
+  if (key in Object.prototype) {
+    // Assignment would call an inherited setter, such as that of `__proto__`,
+    // or throw for an inherited read-only property.
+    Object.defineProperty(object, key, {
+      // A descriptor must not inherit `get` or `set` from `Object.prototype`
+      __proto__: null,
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    } as PropertyDescriptor);
+  } else {
+    object[key] = value;
+  }
+};

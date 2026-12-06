@@ -4,20 +4,18 @@ import { tokenize } from './tokenize.ts';
 import { ParseError } from './error.ts';
 import { ParserContext } from './context.ts';
 
-const DEFAULT_NATIVE_THRESHOLD = 512 * 1024 * 1024;
+// V8's maximum string length
+const DEFAULT_NATIVE_THRESHOLD = 512 * 1024 * 1024 - 24;
 
 export interface ParseOptions {
   /** Byte length of the stream, when known ahead of time. Used to decide whether to fall back to native `JSON.parse`. */
   sizeHint?: number;
-  /** Inputs at or below this byte size are parsed with native `JSON.parse` instead of the streaming parser. Defaults to 512 MiB. */
+  /** Inputs at or below this byte size are parsed with native `JSON.parse` instead of the streaming parser. Defaults to V8's maximum string length, 24 bytes under 512 MiB. */
   streamingThreshold?: number;
 }
 
-function concatUint8Arrays(chunks: Iterable<Uint8Array>): Uint8Array {
-  const chunkArray = Array.isArray(chunks) ? chunks : [...chunks];
-  const concatenated = new Uint8Array(
-    chunkArray.reduce((n, c) => n + c.length, 0),
-  );
+function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array {
+  const concatenated = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
   let offset = 0;
   for (const chunk of chunks) {
     concatenated.set(chunk, offset);
@@ -25,6 +23,33 @@ function concatUint8Arrays(chunks: Iterable<Uint8Array>): Uint8Array {
   }
   return concatenated;
 }
+
+const parseNatively = <T>(inputBuffer: InputBuffer): T =>
+  JSON.parse(
+    new TextDecoder().decode(inputBuffer.bytes.subarray(0, inputBuffer.length)),
+  );
+
+// Tokenizes directly from `chunk` when no bytes are buffered — the common
+// case — so the input isn't copied into `inputBuffer`. Only the unconsumed
+// tail (partial escapes or numbers) is buffered.
+const feedChunk = (
+  ctx: ParserContext,
+  inputBuffer: InputBuffer,
+  chunk: Uint8Array,
+): void => {
+  if (inputBuffer.length === 0) {
+    const consumed = tokenize(ctx, chunk, chunk.length);
+    ctx.chunkBaseOffset += consumed;
+    if (consumed < chunk.length) {
+      inputBuffer.push(chunk.subarray(consumed));
+    }
+  } else {
+    inputBuffer.push(chunk);
+    const consumed = tokenize(ctx, inputBuffer.bytes, inputBuffer.length);
+    ctx.chunkBaseOffset += consumed;
+    inputBuffer.shift(consumed);
+  }
+};
 
 const finishParse = <T>(ctx: ParserContext, inputBuffer: InputBuffer): T => {
   const consumed = tokenize(ctx, inputBuffer.bytes, inputBuffer.length, true);
@@ -52,7 +77,7 @@ const finishParse = <T>(ctx: ParserContext, inputBuffer: InputBuffer): T => {
  *
  * For large inputs, a custom streaming parser is used to avoid materializing
  * the entire document in memory at once. Inputs at or below `streamingThreshold`
- * (default 512 MiB) are handed off to native `JSON.parse` for better performance.
+ * (default just under 512 MiB) are handed off to native `JSON.parse` for better performance.
  */
 function parse<T = unknown>(input: string): T;
 function parse<T = unknown>(
@@ -89,11 +114,14 @@ function parse<T = unknown>(
   }
 
   if (sizeHint !== undefined && sizeHint <= streamingThreshold) {
-    return JSON.parse(
-      new TextDecoder().decode(
-        ArrayBuffer.isView(input) ? input : concatUint8Arrays(input),
-      ),
-    );
+    if (ArrayBuffer.isView(input)) {
+      return JSON.parse(new TextDecoder().decode(input));
+    }
+    const inputBuffer = new InputBuffer(Math.max(sizeHint, 1));
+    for (const chunk of input) {
+      inputBuffer.push(chunk);
+    }
+    return parseNatively(inputBuffer);
   }
 
   const inputBuffer = new InputBuffer();
@@ -101,10 +129,7 @@ function parse<T = unknown>(
 
   const chunks = ArrayBuffer.isView(input) ? [input] : input;
   for (const chunk of chunks) {
-    inputBuffer.push(chunk);
-    const consumed = tokenize(ctx, inputBuffer.bytes, inputBuffer.length);
-    ctx.chunkBaseOffset += consumed;
-    inputBuffer.shift(consumed);
+    feedChunk(ctx, inputBuffer, chunk);
   }
 
   return finishParse(ctx, inputBuffer);
@@ -115,7 +140,7 @@ function parse<T = unknown>(
  *
  * For large inputs, a custom streaming parser is used to avoid materializing
  * the entire document in memory at once. Inputs at or below `streamingThreshold`
- * (default 512 MiB) are handed off to native `JSON.parse` for better performance.
+ * (default just under 512 MiB) are handed off to native `JSON.parse` for better performance.
  */
 async function parseAsync<T = unknown>(
   input: Blob,
@@ -144,18 +169,18 @@ async function parseAsync<T = unknown>(
   }
 
   if (sizeHint !== undefined && sizeHint <= streamingThreshold) {
-    const chunks: Uint8Array[] = [];
+    const inputBuffer = new InputBuffer(Math.max(sizeHint, 1));
     const reader = input.getReader();
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        chunks.push(value);
+        inputBuffer.push(value);
       }
     } finally {
       reader.releaseLock();
     }
-    return JSON.parse(new TextDecoder().decode(concatUint8Arrays(chunks)));
+    return parseNatively(inputBuffer);
   }
 
   const inputBuffer = new InputBuffer();
@@ -167,10 +192,7 @@ async function parseAsync<T = unknown>(
       const { done, value } = await reader.read();
       if (done) break;
 
-      inputBuffer.push(value);
-      const consumed = tokenize(ctx, inputBuffer.bytes, inputBuffer.length);
-      ctx.chunkBaseOffset += consumed;
-      inputBuffer.shift(consumed);
+      feedChunk(ctx, inputBuffer, value);
     }
   } finally {
     reader.releaseLock();

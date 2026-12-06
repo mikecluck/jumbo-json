@@ -1,9 +1,8 @@
 import { Byte, SimpleEscapeSequence, StringBytes } from './constants.ts';
 import { ParserContext } from './context.ts';
+import { decodeUtf8Slice } from './decode.ts';
 import { ParseError } from './error.ts';
 import { ParserState } from './types.ts';
-
-const decoder = new TextDecoder();
 
 const readUInt32LE = (buf: Uint8Array, index: number): number =>
   (buf[index]! |
@@ -12,8 +11,7 @@ const readUInt32LE = (buf: Uint8Array, index: number): number =>
     (buf[index + 3]! << 24)) >>>
   0;
 
-const asciiSlice = (buf: Uint8Array, start: number, end: number): string =>
-  decoder.decode(buf.subarray(start, end));
+const asciiSlice = decodeUtf8Slice;
 
 /**
  * Returns the index of the first byte that wasn't consumed
@@ -32,15 +30,30 @@ export function tokenize(
   if (isLastChunk && end === 0 && ctx.state === ParserState.Number) {
     const str = ctx.getNumberSoFar();
     if (!NUMBER_RE.test(str)) {
-      throw ParseError.expected(ctx.chunkBaseOffset, 'valid number', str);
+      throw ParseError.expected(ctx.numberOffset, 'valid number', str);
     }
     ctx.commit(Number(str));
     return 0;
   }
 
+  ctx.runParser.startBuffer();
+
   let consumed = 0;
   while (consumed < end) {
     switch (ctx.state) {
+      case ParserState.ExpectByteOrderMarkOrValue: {
+        const length = byteOrderMarkPrefixLength(buf, end);
+        const isTruncated = length === end && length < BYTE_ORDER_MARK.length;
+        if (isTruncated && !isLastChunk) {
+          return consumed;
+        }
+        if (length === BYTE_ORDER_MARK.length) {
+          consumed += length;
+        }
+        ctx.state = ParserState.ExpectValue;
+        continue;
+      }
+
       case ParserState.Done: {
         consumed = ws(buf, consumed, end);
         if (consumed >= end) {
@@ -50,10 +63,19 @@ export function tokenize(
         throw ParseError.expectedEndOfInput(ctx.chunkBaseOffset + consumed);
       }
 
+      case ParserState.ExpectValueOrClose:
       case ParserState.ExpectValue: {
         consumed = ws(buf, consumed, end);
         if (consumed >= end) {
           return consumed;
+        }
+
+        if (ctx.isInArray) {
+          const runEnd = ctx.runParser.parse(ctx, buf, consumed, end);
+          if (runEnd > consumed) {
+            consumed = runEnd;
+            continue;
+          }
         }
 
         const char = buf[consumed]!;
@@ -83,7 +105,10 @@ export function tokenize(
           ctx.startArray();
           consumed += 1;
           continue;
-        } else if (char === Byte.RightBracket) {
+        } else if (
+          char === Byte.RightBracket &&
+          ctx.state === ParserState.ExpectValueOrClose
+        ) {
           ctx.endArray();
           consumed += 1;
           continue;
@@ -95,7 +120,7 @@ export function tokenize(
           char === Byte.Minus ||
           (char >= Byte.Zero && char <= Byte.Nine)
         ) {
-          ctx.startNumber();
+          ctx.startNumber(ctx.chunkBaseOffset + consumed);
           continue;
         }
         break;
@@ -106,6 +131,12 @@ export function tokenize(
         if (consumed >= end) {
           return consumed;
         }
+        const runEnd = ctx.runParser.parse(ctx, buf, consumed, end);
+        if (runEnd > consumed) {
+          consumed = runEnd;
+          continue;
+        }
+
         const char = buf[consumed]!;
         if (char === Byte.RightBrace) {
           ctx.endObject();
@@ -114,7 +145,11 @@ export function tokenize(
           consumed += 1;
           ctx.startObjectKey();
         } else {
-          throw ParseError.expected(ctx.chunkBaseOffset + consumed, '"', char);
+          throw ParseError.expected(
+            ctx.chunkBaseOffset + consumed,
+            '"',
+            characterAt(buf, consumed, end),
+          );
         }
         continue;
       }
@@ -124,12 +159,22 @@ export function tokenize(
         if (consumed >= end) {
           return consumed;
         }
+        const runEnd = ctx.runParser.parse(ctx, buf, consumed, end);
+        if (runEnd > consumed) {
+          consumed = runEnd;
+          continue;
+        }
+
         const char = buf[consumed]!;
         if (char === Byte.Quote) {
           consumed += 1;
           ctx.startObjectKey();
         } else {
-          throw ParseError.expected(ctx.chunkBaseOffset + consumed, '"', char);
+          throw ParseError.expected(
+            ctx.chunkBaseOffset + consumed,
+            '"',
+            characterAt(buf, consumed, end),
+          );
         }
         continue;
       }
@@ -141,7 +186,11 @@ export function tokenize(
         }
         const char = buf[consumed]!;
         if (char !== Byte.Colon) {
-          throw ParseError.expected(ctx.chunkBaseOffset + consumed, ':', char);
+          throw ParseError.expected(
+            ctx.chunkBaseOffset + consumed,
+            ':',
+            characterAt(buf, consumed, end),
+          );
         }
         consumed += 1;
         ctx.state = ParserState.ExpectValue;
@@ -168,7 +217,7 @@ export function tokenize(
             throw ParseError.expected(
               ctx.chunkBaseOffset + consumed,
               ']',
-              char,
+              characterAt(buf, consumed, end),
             );
           }
         } else if (ctx.isInObject) {
@@ -179,7 +228,7 @@ export function tokenize(
             throw ParseError.expected(
               ctx.chunkBaseOffset + consumed,
               '}',
-              char,
+              characterAt(buf, consumed, end),
             );
           }
         } else {
@@ -197,11 +246,7 @@ export function tokenize(
         if (i < end || isLastChunk) {
           const str = ctx.getNumberSoFar() + asciiSlice(buf, consumed, i);
           if (!NUMBER_RE.test(str)) {
-            throw ParseError.expected(
-              ctx.chunkBaseOffset + consumed,
-              'valid number',
-              str,
-            );
+            throw ParseError.expected(ctx.numberOffset, 'valid number', str);
           }
           ctx.commit(Number(str));
           consumed = i;
@@ -222,7 +267,7 @@ export function tokenize(
             // Need at least one more byte to know the escape type
             if (i + 1 >= end) {
               if (i > chunkStart) {
-                ctx.addStringChunk(buf.slice(chunkStart, i));
+                ctx.addStringChunk(decodeUtf8Slice(buf, chunkStart, i));
               }
               return i;
             }
@@ -230,80 +275,45 @@ export function tokenize(
             const simple = SimpleEscapeSequence[nextChar];
             if (simple !== undefined) {
               if (i > chunkStart) {
-                ctx.addStringChunk(buf.slice(chunkStart, i));
+                ctx.addStringChunk(decodeUtf8Slice(buf, chunkStart, i));
               }
               ctx.addStringChunk(simple);
               i += 1;
               chunkStart = i + 1;
             } else if (nextChar === Byte.LowerU) {
+              for (let j = i + 2; j < Math.min(i + 6, end); j++) {
+                if (!isHexDigit(buf[j]!)) {
+                  throw ParseError.expected(
+                    ctx.chunkBaseOffset + j,
+                    'hex digit',
+                    characterAt(buf, j, end),
+                  );
+                }
+              }
               // \uXXXX — need 6 bytes total (\, u, 4 hex digits)
               if (i + 6 > end) {
                 if (i > chunkStart) {
-                  ctx.addStringChunk(buf.slice(chunkStart, i));
+                  ctx.addStringChunk(decodeUtf8Slice(buf, chunkStart, i));
                 }
                 return i;
               }
               const hex = asciiSlice(buf, i + 2, i + 6);
-              if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
-                throw ParseError.expected(
-                  ctx.chunkBaseOffset + i + 2,
-                  'hex digit',
-                  buf[i + 2]!,
-                );
-              }
-              let codePoint = parseInt(hex, 16);
-              // Handle surrogate pairs
-              if (codePoint >= 0xd800 && codePoint <= 0xdbff) {
-                // High surrogate — look for low surrogate following it
-                if (i + 12 > end) {
-                  if (i > chunkStart) {
-                    ctx.addStringChunk(buf.slice(chunkStart, i));
-                  }
-                  return i;
-                }
-                if (
-                  buf[i + 6] === Byte.Backslash &&
-                  buf[i + 7] === Byte.LowerU
-                ) {
-                  const lowHex = asciiSlice(buf, i + 8, i + 12);
-                  if (!/^[0-9a-fA-F]{4}$/.test(lowHex)) {
-                    throw ParseError.expected(
-                      ctx.chunkBaseOffset + i + 8,
-                      'hex digit',
-                      buf[i + 8]!,
-                    );
-                  }
-                  const lowSurrogate = parseInt(lowHex, 16);
-                  if (lowSurrogate >= 0xdc00 && lowSurrogate <= 0xdfff) {
-                    codePoint =
-                      0x10000 +
-                      ((codePoint - 0xd800) << 10) +
-                      (lowSurrogate - 0xdc00);
-                    if (i > chunkStart) {
-                      ctx.addStringChunk(buf.slice(chunkStart, i));
-                    }
-                    ctx.addStringChunk(String.fromCodePoint(codePoint));
-                    i += 11;
-                    chunkStart = i + 1;
-                    continue;
-                  }
-                }
-              }
               if (i > chunkStart) {
-                ctx.addStringChunk(buf.slice(chunkStart, i));
+                ctx.addStringChunk(decodeUtf8Slice(buf, chunkStart, i));
               }
-              ctx.addStringChunk(String.fromCodePoint(codePoint));
+              // Concatenating the two halves of a surrogate pair forms the pair
+              ctx.addStringChunk(String.fromCharCode(parseInt(hex, 16)));
               i += 5;
               chunkStart = i + 1;
             } else {
               throw ParseError.expected(
                 ctx.chunkBaseOffset + i + 1,
                 'valid escape character',
-                nextChar,
+                characterAt(buf, i + 1, end),
               );
             }
           } else if (char === Byte.Quote) {
-            ctx.endString(buf.subarray(chunkStart, i));
+            ctx.endString(buf, chunkStart, i);
             consumed = i + 1;
             stringClosed = true;
             break;
@@ -311,7 +321,7 @@ export function tokenize(
             throw ParseError.expected(
               ctx.chunkBaseOffset + i,
               'valid string character',
-              char,
+              characterAt(buf, i, end),
             );
           }
         }
@@ -320,10 +330,11 @@ export function tokenize(
           if (isLastChunk) {
             throw ParseError.unexpectedEndOfInput(ctx.chunkBaseOffset + i);
           }
-          if (i > chunkStart) {
-            ctx.addStringChunk(buf.slice(chunkStart, i));
+          const charEnd = completeUtf8End(buf, chunkStart, i);
+          if (charEnd > chunkStart) {
+            ctx.addStringChunk(decodeUtf8Slice(buf, chunkStart, charEnd));
           }
-          return i;
+          return charEnd;
         }
         continue;
       }
@@ -331,7 +342,7 @@ export function tokenize(
     throw ParseError.expected(
       ctx.chunkBaseOffset + consumed,
       'valid JSON character',
-      buf[consumed] ?? 0,
+      characterAt(buf, consumed, end),
     );
   }
   return consumed;
@@ -424,6 +435,57 @@ const isNumberChar = (char: number): boolean =>
   char === Byte.UpperE ||
   char === Byte.Minus ||
   char === Byte.Plus;
+
+const isHexDigit = (char: number): boolean =>
+  (char >= Byte.Zero && char <= Byte.Nine) ||
+  (char >= Byte.UpperA && char <= Byte.UpperF) ||
+  (char >= Byte.LowerA && char <= Byte.LowerF);
+
+const BYTE_ORDER_MARK = [0xef, 0xbb, 0xbf];
+
+const byteOrderMarkPrefixLength = (buf: Uint8Array, end: number): number => {
+  let length = 0;
+  while (
+    length < end &&
+    length < BYTE_ORDER_MARK.length &&
+    buf[length] === BYTE_ORDER_MARK[length]
+  ) {
+    length++;
+  }
+  return length;
+};
+
+/**
+ * Returns `end`, or the start of the UTF-8 sequence that `end` truncates.
+ */
+const completeUtf8End = (
+  buf: Uint8Array,
+  start: number,
+  end: number,
+): number => {
+  const earliestLead = Math.max(start, end - 3);
+  for (let i = end - 1; i >= earliestLead; i--) {
+    const byte = buf[i]!;
+    if (isContinuationByte(byte)) continue;
+
+    const sequenceLength =
+      byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+    return i + sequenceLength > end ? i : end;
+  }
+  return end;
+};
+
+const characterAt = (buf: Uint8Array, start: number, end: number): string => {
+  const maxCharEnd = Math.min(start + 4, end);
+  let charEnd = start + 1;
+  while (charEnd < maxCharEnd && isContinuationByte(buf[charEnd]!)) {
+    charEnd++;
+  }
+  return decodeUtf8Slice(buf, start, charEnd);
+};
+
+const isContinuationByte = (byte: number): boolean =>
+  byte >= 0x80 && byte < 0xc0;
 
 const ws = (buf: Uint8Array, index: number, end: number): number => {
   while (index < end) {
