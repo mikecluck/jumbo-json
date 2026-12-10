@@ -2,10 +2,11 @@ export class InputBuffer {
   private _buf: Uint8Array;
   private _len: number;
 
-  // Chunks are usually tokenized without being buffered, so the buffer only
-  // holds small unconsumed tails; start small and grow on demand.
+  // A large chunk is tokenized without being buffered, so the buffer may only
+  // hold small unconsumed tails. Start small and grow on demand.
   constructor(capacity = 1024) {
-    this._buf = new Uint8Array(capacity);
+    // Doubling a capacity of zero would never grow it
+    this._buf = new Uint8Array(Math.max(capacity, 1));
     this._len = 0;
   }
 
@@ -13,8 +14,9 @@ export class InputBuffer {
     return this._len;
   }
 
+  /** A view that is valid until the next `push` or `shift`. */
   get bytes(): Uint8Array {
-    return this._buf;
+    return this._buf.subarray(0, this._len);
   }
 
   push(chunk: Uint8Array): void {

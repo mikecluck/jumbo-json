@@ -1,39 +1,21 @@
-import { InputBuffer } from './input-buffer.ts';
-import { ParserState } from './types.ts';
-import { finishPartial, tokenize } from './tokenize.ts';
-import { ParseError } from './error.ts';
-import { ParserContext } from './context.ts';
+import { ChunkParser } from './chunk-parser.ts';
+import type { ChunkParserOptions } from './chunk-parser.ts';
+import type { PartialResult } from './types.ts';
+
+export type { PartialResult };
 
 // V8's maximum string length
 const DEFAULT_NATIVE_THRESHOLD = 512 * 1024 * 1024 - 24;
 
 export interface ParseOptions {
-  /** Byte length of the stream, when known ahead of time. Used to decide whether to fall back to native `JSON.parse`. */
+  /** Byte length of an `Iterable` or stream, when known ahead of time. Used to decide whether to fall back to native `JSON.parse`. Ignored for a `Uint8Array`, array, or `Blob`, whose size is known. */
   sizeHint?: number;
-  /** Inputs at or below this byte size are parsed with native `JSON.parse` instead of the streaming parser. Defaults to V8's maximum string length, 24 bytes under 512 MiB. */
+  /** Inputs at or below this byte size are parsed with native `JSON.parse` instead of the streaming parser. A short `Iterable` or stream may be too, whatever its threshold. Defaults to V8's maximum string length, 24 bytes under 512 MiB. */
   streamingThreshold?: number;
 }
 
-export type PartialResult<T> =
-  /** Only whitespace could follow the input. */
-  | { complete: true; value: T }
-  /** `value` is `undefined` when the document has no value yet. */
-  | { complete: false; value: unknown };
-
-function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array {
-  const concatenated = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
-  let offset = 0;
-  for (const chunk of chunks) {
-    concatenated.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return concatenated;
-}
-
-const parseNatively = <T>(inputBuffer: InputBuffer): T =>
-  JSON.parse(
-    new TextDecoder().decode(inputBuffer.bytes.subarray(0, inputBuffer.length)),
-  );
+const totalLength = (chunks: Uint8Array[]): number =>
+  chunks.reduce((length, chunk) => length + chunk.length, 0);
 
 const forEachChunk = async (
   stream: ReadableStream<Uint8Array>,
@@ -55,58 +37,30 @@ const forEachChunk = async (
   }
 };
 
-// Tokenizes directly from `chunk` when no bytes are buffered — the common
-// case — so the input isn't copied into `inputBuffer`. Only the unconsumed
-// tail (partial escapes or numbers) is buffered.
-const feedChunk = (
-  ctx: ParserContext,
-  inputBuffer: InputBuffer,
-  chunk: Uint8Array,
-): void => {
-  if (inputBuffer.length === 0) {
-    const consumed = tokenize(ctx, chunk, chunk.length);
-    ctx.chunkBaseOffset += consumed;
-    if (consumed < chunk.length) {
-      inputBuffer.push(chunk.subarray(consumed));
-    }
-  } else {
-    inputBuffer.push(chunk);
-    const consumed = tokenize(ctx, inputBuffer.bytes, inputBuffer.length);
-    ctx.chunkBaseOffset += consumed;
-    inputBuffer.shift(consumed);
-  }
-};
+const joinOptions = (
+  sizeHint: number | undefined,
+  streamingThreshold: number,
+): ChunkParserOptions =>
+  sizeHint !== undefined && sizeHint <= streamingThreshold
+    ? { minFirstJoinedLength: streamingThreshold + 1, capacity: sizeHint }
+    : {};
 
-const finishParse = <T>(ctx: ParserContext, inputBuffer: InputBuffer): T => {
-  const consumed = tokenize(ctx, inputBuffer.bytes, inputBuffer.length, true);
-  ctx.chunkBaseOffset += consumed;
-  inputBuffer.shift(consumed);
-  if (inputBuffer.length > 0) {
-    throw ParseError.truncatedInput(ctx.chunkBaseOffset);
+const pushChunks = (
+  input: Uint8Array | Iterable<Uint8Array>,
+  options?: ChunkParserOptions,
+): ChunkParser => {
+  if (ArrayBuffer.isView(input)) {
+    // Nothing follows to join
+    const parser = new ChunkParser({ ...options, minJoinedLength: 0 });
+    parser.push(input);
+    return parser;
   }
 
-  if (ctx.state !== ParserState.Done) {
-    throw ParseError.unexpectedEndOfInput(ctx.chunkBaseOffset);
+  const parser = new ChunkParser(options);
+  for (const chunk of input) {
+    parser.push(chunk);
   }
-
-  if (ctx.frames.length !== 1) {
-    throw new Error(
-      `Expected to have a single root frame, found ${ctx.frames.length}`,
-    );
-  }
-
-  return ctx.frames[0]!.value as T;
-};
-
-const finishPartialParse = <T>(
-  ctx: ParserContext,
-  inputBuffer: InputBuffer,
-): PartialResult<T> => {
-  // Completing a cut off literal also reaches the done state
-  const complete = ctx.state === ParserState.Done;
-  finishPartial(ctx, inputBuffer.bytes, inputBuffer.length);
-  ctx.endContainers();
-  return { complete, value: ctx.frames[0]!.value as T };
+  return parser;
 };
 
 // UTF-8 cannot encode a lone surrogate. One after a backslash stays, because it
@@ -121,111 +75,65 @@ const escapeLoneSurrogates = (text: string): string =>
 /**
  * Parses a JSON document from a synchronous source.
  *
- * For large inputs, a custom streaming parser is used to avoid materializing
- * the entire document in memory at once. Inputs at or below `streamingThreshold`
- * (default just under 512 MiB) are handed off to native `JSON.parse` for better performance.
- */
-function parse<T = unknown>(input: string): T;
-function parse<T = unknown>(
-  input: Uint8Array,
-  options?: Pick<ParseOptions, 'streamingThreshold'>,
-): T;
-function parse<T = unknown>(
-  input: Iterable<Uint8Array>,
-  options?: ParseOptions,
-): T;
-function parse<T = unknown>(
-  input: string | Uint8Array | Iterable<Uint8Array>,
-  options?: ParseOptions,
-): T;
-function parse<T = unknown>(
-  input: string | Uint8Array | Iterable<Uint8Array>,
-  options?: ParseOptions,
-): T {
-  if (typeof input === 'string') {
-    return JSON.parse(input);
-  }
-
-  // eslint-disable-next-line prefer-const
-  let { sizeHint, streamingThreshold = DEFAULT_NATIVE_THRESHOLD } =
-    options ?? {};
-
-  if (sizeHint === undefined) {
-    if (Array.isArray(input)) {
-      input = concatUint8Arrays(input);
-      sizeHint = input.byteLength;
-    } else if (ArrayBuffer.isView(input)) {
-      sizeHint = input.byteLength;
-    }
-  }
-
-  if (sizeHint !== undefined && sizeHint <= streamingThreshold) {
-    if (ArrayBuffer.isView(input)) {
-      return JSON.parse(new TextDecoder().decode(input));
-    }
-    const inputBuffer = new InputBuffer(Math.max(sizeHint, 1));
-    for (const chunk of input) {
-      inputBuffer.push(chunk);
-    }
-    return parseNatively(inputBuffer);
-  }
-
-  const inputBuffer = new InputBuffer();
-  const ctx = new ParserContext();
-
-  const chunks = ArrayBuffer.isView(input) ? [input] : input;
-  for (const chunk of chunks) {
-    feedChunk(ctx, inputBuffer, chunk);
-  }
-
-  return finishParse(ctx, inputBuffer);
-}
-
-/**
- * Parses a JSON document from an asynchronous source.
+ * Reads up to 64 KiB of an `Iterable` before parsing it, so an error in the
+ * document may be thrown later than the chunk that contains it.
  *
  * For large inputs, a custom streaming parser is used to avoid materializing
  * the entire document in memory at once. Inputs at or below `streamingThreshold`
  * (default just under 512 MiB) are handed off to native `JSON.parse` for better performance.
  */
-async function parseAsync<T = unknown>(
-  input: Blob,
-  options?: Pick<ParseOptions, 'streamingThreshold'>,
-): Promise<T>;
-async function parseAsync<T = unknown>(
-  input: ReadableStream<Uint8Array>,
-  options?: ParseOptions,
-): Promise<T>;
-async function parseAsync<T = unknown>(
-  input: Blob | ReadableStream<Uint8Array>,
-  options?: ParseOptions,
-): Promise<T>;
-async function parseAsync<T = unknown>(
+const parse = <T = unknown>(
+  input: string | Uint8Array | Iterable<Uint8Array>,
+  {
+    sizeHint,
+    streamingThreshold = DEFAULT_NATIVE_THRESHOLD,
+  }: ParseOptions = {},
+): T => {
+  if (typeof input === 'string') {
+    return JSON.parse(input);
+  }
+
+  if (ArrayBuffer.isView(input)) {
+    return input.byteLength <= streamingThreshold
+      ? JSON.parse(new TextDecoder().decode(input))
+      : pushChunks(input).finish();
+  }
+
+  const size = Array.isArray(input) ? totalLength(input) : sizeHint;
+  return pushChunks(input, joinOptions(size, streamingThreshold)).finish();
+};
+
+/**
+ * Parses a JSON document from an asynchronous source.
+ *
+ * Reads up to 64 KiB of a stream before parsing it, so the promise may reject
+ * later than the chunk that contains an error. If the stream stalls first, the
+ * promise stays pending. If the stream errors first, the promise rejects with
+ * the stream's error.
+ *
+ * For large inputs, a custom streaming parser is used to avoid materializing
+ * the entire document in memory at once. Inputs at or below `streamingThreshold`
+ * (default just under 512 MiB) are handed off to native `JSON.parse` for better performance.
+ */
+const parseAsync = async <T = unknown>(
   input: Blob | ReadableStream<Uint8Array>,
   {
     sizeHint,
     streamingThreshold = DEFAULT_NATIVE_THRESHOLD,
   }: ParseOptions = {},
-): Promise<T> {
+): Promise<T> => {
   if (input instanceof Blob) {
     if (input.size <= streamingThreshold) {
       return JSON.parse(await input.text());
     }
+    sizeHint = input.size;
     input = input.stream();
   }
 
-  if (sizeHint !== undefined && sizeHint <= streamingThreshold) {
-    const inputBuffer = new InputBuffer(Math.max(sizeHint, 1));
-    await forEachChunk(input, (chunk) => inputBuffer.push(chunk));
-    return parseNatively(inputBuffer);
-  }
-
-  const inputBuffer = new InputBuffer();
-  const ctx = new ParserContext();
-  await forEachChunk(input, (chunk) => feedChunk(ctx, inputBuffer, chunk));
-
-  return finishParse(ctx, inputBuffer);
-}
+  const parser = new ChunkParser(joinOptions(sizeHint, streamingThreshold));
+  await forEachChunk(input, (chunk) => parser.push(chunk));
+  return parser.finish();
+};
 
 /**
  * Parses the start of a JSON document from a synchronous source.
@@ -241,40 +149,28 @@ async function parseAsync<T = unknown>(
 const parsePartial = <T = unknown>(
   input: string | Uint8Array | Iterable<Uint8Array>,
 ): PartialResult<T> => {
-  const inputBuffer = new InputBuffer();
-  const ctx = new ParserContext();
-
-  let chunks: Iterable<Uint8Array>;
   if (typeof input === 'string') {
+    const bytes = new TextEncoder().encode(escapeLoneSurrogates(input));
     // As in `JSON.parse`, only bytes can start with a byte order mark
-    ctx.state = ParserState.ExpectValue;
-    chunks = [new TextEncoder().encode(escapeLoneSurrogates(input))];
-  } else {
-    chunks = ArrayBuffer.isView(input) ? [input] : input;
-  }
-  for (const chunk of chunks) {
-    feedChunk(ctx, inputBuffer, chunk);
+    return pushChunks(bytes, { allowByteOrderMark: false }).finishPartial();
   }
 
-  return finishPartialParse(ctx, inputBuffer);
+  return pushChunks(input).finishPartial();
 };
 
 /**
  * Parses the start of a JSON document from an asynchronous source.
  *
  * Resolves when the source ends, to the same result as `parsePartial`. Rejects if
- * the source errors.
+ * the source errors. Delays an error in the document as `parseAsync` does.
  */
 const parsePartialAsync = async <T = unknown>(
   input: Blob | ReadableStream<Uint8Array>,
 ): Promise<PartialResult<T>> => {
-  const inputBuffer = new InputBuffer();
-  const ctx = new ParserContext();
-
+  const parser = new ChunkParser();
   const stream = input instanceof Blob ? input.stream() : input;
-  await forEachChunk(stream, (chunk) => feedChunk(ctx, inputBuffer, chunk));
-
-  return finishPartialParse(ctx, inputBuffer);
+  await forEachChunk(stream, (chunk) => parser.push(chunk));
+  return parser.finishPartial();
 };
 
 export const JumboJSON = {

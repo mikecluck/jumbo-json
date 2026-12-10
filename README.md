@@ -14,10 +14,9 @@ V8's string size cap (~512 MB) means `JSON.parse` throws a `RangeError` on
 large inputs before it even starts parsing. jumbo-json reads straight from bytes
 so that limit doesn't apply.
 
-Below that threshold, `JSON.parse` is still faster than jumbo-json, which scans
-the bytes in JavaScript to find the parts it can pass to `JSON.parse`. When
-the input size is known and small enough, jumbo-json falls back to `JSON.parse`
-automatically.
+jumbo-json passes the document to `JSON.parse` in pieces, so it is nearly as fast
+as `JSON.parse` when the pieces are large. When the input size is known and small
+enough, jumbo-json passes the whole document to `JSON.parse` instead.
 
 ## Usage
 

@@ -1,11 +1,9 @@
 import type { Frame } from './types.ts';
 import { decodeUtf8Slice } from './decode.ts';
-import { RunParser } from './run-parser.ts';
 import { FrameKind, ParserState } from './types.ts';
 
 export class ParserContext {
   chunkBaseOffset: number;
-  readonly runParser = new RunParser();
   numberOffset: number;
   frames: Frame[];
   state: ParserState[keyof ParserState];
@@ -23,12 +21,8 @@ export class ParserContext {
     this.parsingObjectKey = false;
   }
 
-  get isNotInRoot() {
-    return this.frames[this.frames.length - 1]?.kind !== FrameKind.Root;
-  }
-
-  get isInObject() {
-    return this.frames[this.frames.length - 1]?.kind === FrameKind.Object;
+  get rootValue(): unknown {
+    return this.frames[0]!.value;
   }
 
   get isInArray() {
@@ -40,22 +34,18 @@ export class ParserContext {
     this.state = ParserState.ExpectValueOrClose;
   }
 
-  endArray() {
-    this.commit(this.frames.pop()!.value);
-  }
-
   startObject() {
     this.frames.push({ kind: FrameKind.Object, value: {}, pendingKey: '' });
     this.state = ParserState.ExpectKeyOrClose;
   }
 
-  endObject() {
+  endContainer() {
     this.commit(this.frames.pop()!.value);
   }
 
   endContainers() {
-    while (this.isNotInRoot) {
-      this.commit(this.frames.pop()!.value);
+    while (this.frames.length > 1) {
+      this.endContainer();
     }
   }
 
